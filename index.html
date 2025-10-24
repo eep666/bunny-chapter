@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full bg-gray-900">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bunny.net Chapter Update Tool</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load React & Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        /* Simple loading spinner */
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-radius: 50%;
+            border-top: 4px solid #fff;
+            width: 24px;
+            height: 24px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        /* Style for toggle buttons */
+        .toggle-btn {
+            @apply px-4 py-2 text-sm font-medium rounded-md;
+        }
+        .toggle-btn-active {
+            @apply bg-blue-600 text-white;
+        }
+        .toggle-btn-inactive {
+            @apply bg-gray-700 text-gray-300 hover:bg-gray-600;
+        }
+        /* New Modal Styles */
+        /* Modal styles removed */
+    </style>
+</head>
+<body class="h-full font-sans text-gray-200">
+    <div id="root" class="flex flex-col items-center justify-start min-h-full p-4 py-12"></div>
+
+    <!-- React App Code -->
+    <script type="text/babel">
+        const { useState } = React;
+
+        // --- Gemini API Helper ---
+        // Implements exponential backoff for API calls
+        async function exponentialBackoffFetch(url, options, retries = 5, delay = 1000) {
+            try {
+                const response = await fetch(url, options);
+                if (!response.ok) {
+                    if (response.status === 429 && retries > 0) {
+                        // Too many requests, wait and retry
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        return exponentialBackoffFetch(url, options, retries - 1, delay * 2);
+                    }
+                    // Other non-ok response
+                    const errorText = await response.text();
+                    throw new Error(`API Error: ${response.status} ${response.statusText} - ${errorText}`);
+                }
+                return response.json();
+            } catch (error) {
+                // Network errors or fetch failures
+                if (retries > 0) {
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return exponentialBackoffFetch(url, options, retries - 1, delay * 2);
+                }
+                // Max retries reached
+                throw error;
+            }
+        }
+
+        // --- Main Tool Component ---
+        function App() {
+            // State for Bunny.net form inputs
+            const [apiKey, setApiKey] = useState('');
+            const [libraryId, setLibraryId] = useState('');
+            const [videoId, setVideoId] = useState('');
+            const [chaptersText, setChaptersText] = useState('');
+            const [mode, setMode] = useState('simple'); // 'simple' or 'json'
+            
+            // State for AI Generator
+            const [isAiLoading, setIsAiLoading] = useState(false);
+            // const [isAiFeaturesLoading, setIsAiFeaturesLoading] = useState(false); // Removed
+
+            // State for loading and messages
+            const [isLoading, setIsLoading] = useState(false);
+            const [message, setMessage] = useState({ type: '', text: '' });
+            
+            // New state for modal
+            // const [modalContent, setModalContent] = useState(null); // Removed
+
+            // --- AI Generator Logic (Schema) ---
+            const handleAiSubmit = async () => {
+                if (chaptersText.trim() === '') { // Read from chaptersText
+                    setMessage({ type: 'error', text: 'Please enter some raw chapter text first.' });
+                    return;
+                }
+                setIsAiLoading(true);
+                setMessage({ type: '', text: '' });
+
+                // This schema forces the AI to return data in the *exact* format we need
+                const responseSchema = {
+                    type: "OBJECT",
+                    properties: {
+                        chapters: {
+                            type: "ARRAY",
+                            items: {
+                                type: "OBJECT",
+                                properties: {
+                                    title: { type: "STRING" },
+                                    start: { type: "NUMBER" },
+                                    end: { type: "NUMBER" }
+                                },
+                                required: ["title", "start", "end"]
+                            }
+                        }
+                    },
+                    required: ["chapters"]
+                };
+
+                const systemPrompt = `You are an expert video chaptering assistant. The user will provide a raw list of chapters and timestamps. Your ONLY job is to convert this text into a valid JSON object matching the provided schema.
+
+- 'start' is the start time in seconds.
+- 'end' is the end time in seconds.
+- Timestamps like '1:30' must be converted to seconds (90).
+- Be smart about inferring the 'end' time. The 'end' time for one chapter is usually the 'start' time of the *next* chapter.
+- For the very last chapter, you may have to estimate the 'end' time if it's not provided, or set it to a reasonable duration after the start.`;
+
+                const geminiApiKey = ""; // Canvas will provide this
+                const apiUrl = `https://generativelace.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${geminiApiKey}`;
+
+                const payload = {
+                    contents: [{
+                        parts: [{ text: chaptersText }] // Read from chaptersText
+                    }],
+                    systemInstruction: {
+                        parts: [{ text: systemPrompt }]
+                    },
+                    generationConfig: {
+                        responseMimeType: "application/json",
+                        responseSchema: responseSchema
+                    }
+                };
+
+                try {
+                    const result = await exponentialBackoffFetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    const part = result?.candidates?.[0]?.content?.parts?.[0];
+                    if (part && part.text) {
+                        // Success! Format and set the state.
+                        const jsonText = part.text;
+                        const prettyJson = JSON.stringify(JSON.parse(jsonText), null, 2);
+                        setChaptersText(prettyJson); // Set main text area
+                        setMode('json'); // Switch to JSON mode
+                        setMessage({ type: 'success', text: 'AI generation successful! Review the JSON below and submit.' });
+                    } else {
+                        throw new Error('Invalid AI response structure.');
+                    }
+
+                } catch (error) {
+                    setMessage({ type: 'error', text: `AI Generation Failed: ${error.message}` });
+                } finally {
+                    setIsAiLoading(false);
+                }
+            };
+
+            // --- New AI Feature Logic (Standard Text Gen) ---
+            // All functions related to AI features (getChapterTextForPrompt, callStandardGemini, handleGenerateTitles, handleGenerateDescription) have been removed.
+
+
+            // --- Helper function to parse the SIMPLE chapter text ---
+            const parseChapters = () => {
+                const lines = chaptersText.split('\n').filter(line => line.trim() !== '');
+                const chapters = lines.map(line => {
+                    const parts = line.split(',');
+                    if (parts.length < 3) {
+                        throw new Error(`Invalid line: "${line}". Format must be: start_seconds, end_seconds, title`);
+                    }
+                    
+                    const start = parseInt(parts[0].trim(), 10);
+                    const end = parseInt(parts[1].trim(), 10);
+                    const title = parts.slice(2).join(',').trim(); 
+
+                    if (isNaN(start) || isNaN(end)) {
+                        throw new Error(`Invalid timestamps in line: "${line}".`);
+                    }
+
+                    return { title, start, end };
+                });
+                return { chapters }; // Return in the format the API expects
+            };
+
+            // --- Main function to handle the Bunny.net API call ---
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                setIsLoading(true);
+                setMessage({ type: '', text: '' });
+
+                let requestBody;
+                try {
+                    if (chaptersText.trim() === '') {
+                        throw new Error("Chapter data is empty.");
+                    }
+
+                    if (mode === 'simple') {
+                        // 1a. Parse the simple text
+                        requestBody = parseChapters();
+                    } else {
+                        // 1b. Parse the JSON text
+                        requestBody = JSON.parse(chaptersText);
+                        // Basic validation
+                        if (!requestBody.chapters) {
+                            throw new Error('Invalid JSON. Must be an object with a "chapters" key. E.g., { "chapters": [...] }');
+                        }
+                    }
+
+                } catch (error) {
+                    setIsLoading(false);
+                    setMessage({ type: 'error', text: `Input Error: ${error.message}` });
+                    return;
+                }
+
+                // 2. Construct the API endpoint
+                const apiUrl = `https://video.bunnycdn.com/library/${libraryId}/videos/${videoId}`;
+
+                // 3. Make the API call using fetch
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'AccessKey': apiKey // Your API Key
+                        },
+                        body: JSON.stringify(requestBody)
+                    });
+
+                    if (!response.ok) {
+                        const errorData = await response.json();
+                        throw new Error(`API Error (${response.status}): ${errorData.message || 'Unknown error'}`);
+                    }
+
+                    setMessage({ type: 'success', text: 'Chapters updated successfully!' });
+                    setChaptersText(''); // Clear text area on success
+                    // setAiInput(''); // No longer needed
+                } catch (error) {
+                    setMessage({ type: 'error', text: error.message });
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            // --- Reusable Input Component ---
+            const InputField = ({ label, value, onChange, placeholder, type = 'text', helpText }) => (
+                <div className="mb-4">
+                    <label className="block text-sm font-medium text-gray-300 mb-1">{label}</label>
+                    <input
+                        type={type}
+                        value={value}
+                        onChange={e => onChange(e.target.value)}
+                        placeholder={placeholder}
+                        className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-md text-gray-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    {helpText && <p className="text-xs text-gray-500 mt-1">{helpText}</p>}
+                </div>
+            );
+
+            const simplePlaceholder = `Enter chapters, one per line. Format:
+start_seconds, end_seconds, Chapter Title
+0, 59, Introduction
+60, 299, Main Content
+300, 540, Conclusion`;
+
+            const jsonPlaceholder = `Enter the full JSON payload, like in Postman.
+Example:
+{
+  "chapters": [
+    {
+      "title": "Introduction",
+      "start": 0,
+      "end": 59
+    },
+    {
+      "title": "Main Content",
+      "start": 60,
+      "end": 299
+    }
+  ]
+}`;
+
+            // --- Render the UI ---
+            return (
+                <div className="w-full max-w-2xl bg-gray-800 shadow-2xl rounded-lg p-6 md:p-8">
+                    <h1 className="text-2xl font-bold text-center text-white mb-6">
+                        Bunny.net Chapter Update Tool
+                    </h1>
+                    
+                    <div className="p-4 mb-6 bg-yellow-900/30 border border-yellow-700 text-yellow-300 rounded-md">
+                        <strong className="font-bold">Security Warning:</strong> Your API Key is entered in the browser. For internal team use only.
+                    </div>
+
+                    <form onSubmit={handleSubmit}>
+                        {/* --- Credentials Section --- */}
+                        <section className="mb-6">
+                            <h2 className="text-lg font-semibold text-gray-200 mb-3 border-b border-gray-700 pb-2">Credentials</h2>
+                            <InputField
+                                label="Bunny.net API Key"
+                                value={apiKey}
+                                onChange={setApiKey}
+                                placeholder="Your video.bunny.net API key"
+                                type="password"
+                            />
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <InputField
+                                    label="Video Library ID"
+                                    value={libraryId}
+                                    onChange={setLibraryId}
+                                    placeholder="e.g., 123456"
+                                />
+                                <InputField
+                                    label="Video GUID"
+                                    value={videoId}
+                                    onChange={setVideoId}
+                                    placeholder="e.g., abc-123-def-456"
+                                />
+                            </div>
+                        </section>
+                        
+                        {/* --- Chapter Input Section --- */}
+                        <section className="mb-6">
+                            <h2 className="text-lg font-semibold text-gray-200 mb-3 border-b border-gray-700 pb-2">Chapter Data</h2>
+                            <div className="mb-2">
+                                <label className="block text-sm font-medium text-gray-300 mb-2">Input Mode</label>
+                                <div className="flex space-x-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => setMode('simple')}
+                                        className={`toggle-btn ${mode === 'simple' ? 'toggle-btn-active' : 'toggle-btn-inactive'}`}
+                                    >
+                                        Simple
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setMode('json')}
+                                        className={`toggle-btn ${mode === 'json' ? 'toggle-btn-active' : 'toggle-btn-inactive'}`}
+                                    >
+                                        JSON (Advanced)
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="mb-4">
+                                <label className="block text-sm font-medium text-gray-300 mb-1">
+                                    {mode === 'simple' ? 'Chapters (Simple Format)' : 'JSON Body'}
+                                </label>
+                                <textarea
+                                    value={chaptersText}
+                                    onChange={e => setChaptersText(e.target.value)}
+                                    rows="10"
+                                    className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-md text-gray-200 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
+                                    placeholder={mode === 'simple' ? simplePlaceholder : jsonPlaceholder}
+                                ></textarea>
+                                {mode === 'simple' && (
+                                    <p className="text-xs text-gray-500 mt-1">
+                                        Format: <strong>start_seconds, end_seconds, Title</strong>
+                                    </p>
+                                )}
+                            </div>
+
+                            {/* --- AI Generator Button --- */}
+                            <div className="mb-6">
+                                <button
+                                    type="button" // Prevent form submission
+                                    onClick={handleAiSubmit}
+                                    disabled={isAiLoading}
+                                    className="w-full flex items-center justify-center bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded-md transition duration-200 disabled:bg-gray-600"
+                                >
+                                    {isAiLoading ? <div className="spinner"></div> : 'Generate JSON from Text Above'}
+                                </button>
+                                <p className="text-xs text-gray-500 mt-2 text-center">
+                                    Paste raw text (e.g., "1:30 Intro") above, then click here to convert.
+                                </p>
+                            </div>
+                            
+                            {/* --- New AI Features --- */}
+                            {/* This section has been removed */}
+                        </section>
+
+                        {/* --- AI Generator Section --- */}
+                        {/* This section is now removed and integrated above */}
+
+                        {/* --- Submit Button --- */}
+                        <section>
+                            <button
+                                type="submit"
+                                disabled={isLoading || isAiLoading}
+                                className="w-full flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md transition duration-200 disabled:bg-gray-600"
+                            >
+                                {isLoading ? <div className="spinner"></div> : 'Add/Update Chapters'}
+                            </button>
+                        </section>
+                    </form>
+
+                    {/* --- Message Area --- */}
+                    {message.text && (
+                        <div className={`mt-6 p-3 rounded-md text-sm ${
+                            message.type === 'success' ? 'bg-green-800/50 text-green-300' : 'bg-red-800/50 text-red-300'
+                        }`}>
+                            {message.text}
+                        </div>
+                    )}
+
+                    {/* --- New Modal Component --- */}
+                    {/* Modal component removed */}
+                </div>
+            );
+        }
+
+        // Mount the React app to the 'root' div
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
+
